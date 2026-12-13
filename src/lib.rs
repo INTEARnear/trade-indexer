@@ -269,7 +269,7 @@ impl<T: TradeEventHandler> Indexer for TradeIndexer<T> {
             .expect("The tree has the receipts of the block it comes with");
         let events = receipt_events(
             receipt,
-            transaction.transaction.transaction.hash,
+            transaction.transaction.outcome.execution_outcome.id,
             Some(transaction),
             self.is_testnet,
         );

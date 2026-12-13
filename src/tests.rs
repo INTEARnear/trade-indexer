@@ -1,12 +1,18 @@
 use async_trait::async_trait;
 use inindexer::{
-    BlockRange, near_indexer_primitives::types::BlockHeight, teardata::TeardataProvider,
+    BlockRange, MessageStreamer,
+    near_indexer_primitives::{CryptoHash, types::BlockHeight},
+    neardata::NeardataProvider,
 };
 use intear_events::events::trade::trade_pool_change::{
     AidolsPool, IntearAssetWithBalance, IntearPlachFeeConfiguration, IntearPlachFeeReceiver,
     IntearPlachPool, IntearQoqPool, IntearQoqPoolRateSource, RefDclPool,
 };
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
+use tokio::{sync::mpsc, task::JoinHandle};
 
 use inindexer::{
     Indexer, IndexerExecutionOutcomeWithReceipt, IndexerOptions, StreamerMessage,
@@ -34,10 +40,109 @@ struct TestHandler {
 /// The trees also read the blocks just before the range, which have the transactions of the
 /// receipts at its start. In the congestion of early 2024, gas refunds came up to 30 blocks after
 /// their transactions.
+const WARM_UP_BLOCKS: BlockHeight = 50;
+
 fn options(range: BlockRange) -> IndexerOptions {
     IndexerOptions {
-        warm_up_blocks: 50,
+        warm_up_blocks: WARM_UP_BLOCKS,
         ..IndexerOptions::default_with_range(range)
+    }
+}
+
+const RECORD_ENV_VAR: &str = "RECORD_FIXTURES";
+
+pub struct FixtureBlocks;
+
+#[async_trait]
+impl MessageStreamer for FixtureBlocks {
+    type Error = std::convert::Infallible;
+
+    async fn stream(
+        self,
+        first_block_inclusive: BlockHeight,
+        last_block_exclusive: Option<BlockHeight>,
+    ) -> Result<
+        (
+            JoinHandle<Result<(), Self::Error>>,
+            mpsc::Receiver<StreamerMessage>,
+        ),
+        Self::Error,
+    > {
+        let last_block_exclusive =
+            last_block_exclusive.expect("Block fixtures need a range with an end");
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "fixtures/blocks/{first_block_inclusive}-{last_block_exclusive}.json.zst"
+        ));
+        let blocks: Vec<StreamerMessage> = if path.exists() {
+            let compressed = std::fs::read(&path).unwrap();
+            serde_json::from_slice(&zstd::decode_all(compressed.as_slice()).unwrap()).unwrap()
+        } else if std::env::var_os(RECORD_ENV_VAR).is_some() {
+            let mut blocks =
+                download_from_neardata(first_block_inclusive, last_block_exclusive).await;
+            strip_unused_warm_up_data(&mut blocks, first_block_inclusive + WARM_UP_BLOCKS);
+            let json = serde_json::to_vec(&blocks).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, zstd::encode_all(json.as_slice(), 19).unwrap()).unwrap();
+            blocks
+        } else {
+            panic!(
+                "No block fixture {}, run the test with {RECORD_ENV_VAR}=1 to download it",
+                path.display()
+            );
+        };
+
+        let (sender, receiver) = mpsc::channel(blocks.len());
+        for block in blocks {
+            sender.try_send(block).unwrap();
+        }
+        Ok((tokio::spawn(async { Ok(()) }), receiver))
+    }
+}
+
+async fn download_from_neardata(
+    first_block_inclusive: BlockHeight,
+    last_block_exclusive: BlockHeight,
+) -> Vec<StreamerMessage> {
+    let (handle, mut receiver) = NeardataProvider::mainnet()
+        .stream(first_block_inclusive, Some(last_block_exclusive))
+        .await
+        .unwrap();
+    let mut blocks = Vec::new();
+    while let Some(block) = receiver.recv().await {
+        blocks.push(block);
+    }
+    handle.await.unwrap().unwrap();
+    blocks
+}
+
+/// Warm-up blocks only fill the transaction trees, so they only need the transactions and
+/// receipts of the trees that the tested blocks use. The rest is most of the fixture size.
+fn strip_unused_warm_up_data(blocks: &mut [StreamerMessage], first_tested_block: BlockHeight) {
+    let first_tested_block_index =
+        blocks.partition_point(|block| block.block.header.height < first_tested_block);
+    let (warm_up_blocks, tested_blocks) = blocks.split_at_mut(first_tested_block_index);
+    let used_transactions: HashSet<CryptoHash> = tested_blocks
+        .iter()
+        .flat_map(|block| &block.shards)
+        .flat_map(|shard| &shard.receipt_execution_outcomes)
+        .map(|receipt| receipt.tx_hash)
+        .collect();
+    for shard in warm_up_blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.shards)
+    {
+        shard
+            .receipt_execution_outcomes
+            .retain(|receipt| used_transactions.contains(&receipt.tx_hash));
+        shard.state_changes.clear();
+        if let Some(chunk) = &mut shard.chunk {
+            chunk.transactions.retain(|transaction| {
+                used_transactions.contains(&transaction.outcome.execution_outcome.id)
+            });
+            chunk.receipts.clear();
+            chunk.local_receipts.clear();
+            chunk.instant_receipts.clear();
+        }
     }
 }
 
@@ -93,7 +198,7 @@ async fn detects_ref_trades() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 176281650,
             end_exclusive: Some(176281660),
@@ -185,7 +290,7 @@ async fn detects_ref_multistep_trades() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 118_214_454,
             end_exclusive: Some(118_214_461),
@@ -333,7 +438,7 @@ async fn detects_ref_tearbot_trades() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 176281537,
             end_exclusive: Some(176281542),
@@ -605,7 +710,7 @@ async fn detects_ref_arbitrage_trades() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 118_212_504,
             end_exclusive: Some(118_212_506),
@@ -808,7 +913,7 @@ async fn doesnt_detect_failed_ref_arbitrage_trades() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 118_214_071,
             end_exclusive: Some(118_214_073),
@@ -842,7 +947,7 @@ async fn doesnt_detect_failed_ref_trades() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 112_087_639,
             end_exclusive: Some(112_087_643),
@@ -876,7 +981,7 @@ async fn detects_delegate_ref_trades() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 115_224_414,
             end_exclusive: Some(115_224_420),
@@ -1024,7 +1129,7 @@ async fn detects_ref_state_changes() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 118_210_089,
             end_exclusive: Some(118_210_094),
@@ -1079,7 +1184,7 @@ async fn detects_ref_hot_tg_trades() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 124_427_306,
             end_exclusive: Some(124_427_323),
@@ -1195,7 +1300,7 @@ async fn detects_ref_liquidity_add() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 129_352_974,
             end_exclusive: Some(129_352_978),
@@ -1264,7 +1369,7 @@ async fn detects_ref_liquidity_remove() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 129_364_250,
             end_exclusive: Some(129_364_254),
@@ -1333,7 +1438,7 @@ async fn detects_ref_swap_by_output() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 131_092_276,
             end_exclusive: Some(131_092_280),
@@ -1419,7 +1524,7 @@ async fn detects_ref_swap_by_output_transfer() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 142_760_523,
             end_exclusive: Some(142_760_532),
@@ -1517,7 +1622,7 @@ async fn detects_aidols_buy() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 176287820,
             end_exclusive: Some(176287830),
@@ -1611,7 +1716,7 @@ async fn detects_aidols_sell() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 137409038,
             end_exclusive: Some(137409042),
@@ -1698,7 +1803,7 @@ async fn detects_aidols_state_changes() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 137406979,
             end_exclusive: Some(137406984),
@@ -1735,7 +1840,7 @@ async fn detects_refdcl_trades() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 143_270_323,
             end_exclusive: Some(143_270_329),
@@ -1813,7 +1918,7 @@ async fn detects_refdcl_swap_by_output_trades() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 217_682_326,
             end_exclusive: Some(217_682_332),
@@ -1903,7 +2008,7 @@ async fn detects_refdcl_pool_state_changes() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 217_682_328,
             end_exclusive: Some(217_682_329),
@@ -1967,7 +2072,7 @@ async fn detects_refdcl_v1_pool_state_changes() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 218_324_945,
             end_exclusive: Some(218_324_946),
@@ -2031,7 +2136,7 @@ async fn detects_ref_degen_pool_state_changes() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 150_611_257,
             end_exclusive: Some(150_611_259),
@@ -2130,7 +2235,7 @@ async fn detects_intear_plach_trades() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 183_810_119,
             end_exclusive: Some(183_810_123),
@@ -2216,7 +2321,7 @@ async fn detects_intear_plach_pool_state_changes() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 219_301_500,
             end_exclusive: Some(219_301_511),
@@ -2276,7 +2381,7 @@ async fn detects_intear_plach_liquidity_add() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 184_680_178,
             end_exclusive: Some(184_680_182),
@@ -2327,7 +2432,7 @@ async fn detects_intear_plach_liquidity_remove() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 184_680_720,
             end_exclusive: Some(184_680_724),
@@ -2378,7 +2483,7 @@ async fn detects_aggregatedex_trades() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 216_110_630,
             end_exclusive: Some(216_110_660),
@@ -2532,7 +2637,7 @@ async fn detects_refdcl_liquidity_add() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 218_422_765,
             end_exclusive: Some(218_422_769),
@@ -2590,7 +2695,7 @@ async fn doesnt_detect_refdcl_fee_claims_as_liquidity_remove() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 218_422_810,
             end_exclusive: Some(218_422_814),
@@ -2612,7 +2717,7 @@ async fn detects_refdcl_liquidity_remove() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 218_404_295,
             end_exclusive: Some(218_404_299),
@@ -2699,7 +2804,7 @@ async fn doesnt_detect_refdcl_limit_orders_as_trades() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 219_513_928,
             end_exclusive: Some(219_513_933),
@@ -2722,7 +2827,7 @@ async fn detects_intear_plach_launch_buys_as_the_dev() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 219_301_500,
             end_exclusive: Some(219_301_511),
@@ -2797,7 +2902,7 @@ async fn detects_aggregatedex_referrer() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 219_924_060,
             end_exclusive: Some(219_924_073),
@@ -2891,7 +2996,7 @@ async fn assert_aggregatedex_referrer(
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive,
             end_exclusive: Some(end_exclusive),
@@ -2926,7 +3031,7 @@ async fn detects_intear_plach_split_route_trades() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 220_224_540,
             end_exclusive: Some(220_224_543),
@@ -3030,7 +3135,7 @@ async fn detects_intear_qoq_trades() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 223_607_488,
             end_exclusive: Some(223_607_493),
@@ -3102,7 +3207,7 @@ async fn detects_intear_qoq_pool_state_changes() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 223_607_488,
             end_exclusive: Some(223_607_493),
@@ -3153,7 +3258,7 @@ async fn detects_intear_qoq_liquidity_add() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 223_603_883,
             end_exclusive: Some(223_603_887),
@@ -3264,7 +3369,7 @@ impl Indexer for ReceiptsOnlyIndexer {
         };
         self.events.extend(receipt_events(
             &receipt,
-            transaction.transaction.transaction.hash,
+            transaction.transaction.outcome.execution_outcome.id,
             None,
             false,
         ));
@@ -3278,7 +3383,7 @@ async fn detects_direct_ref_trades_without_transaction_tree() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 176281650,
             end_exclusive: Some(176281660),
@@ -3362,7 +3467,7 @@ async fn detects_intear_referral_fees_as_paid_by_the_trader() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 223_703_358,
             end_exclusive: Some(223_703_364),
@@ -3470,7 +3575,7 @@ async fn detects_intear_quote_improvement_fees_as_paid_by_the_trader() {
 
     run_indexer(
         &mut indexer,
-        TeardataProvider::mainnet(),
+        FixtureBlocks,
         options(BlockRange::Range {
             start_inclusive: 225_311_275,
             end_exclusive: Some(225_311_281),
